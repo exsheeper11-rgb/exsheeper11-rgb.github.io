@@ -16,12 +16,51 @@ jobs:
       - name: Clone upstream ScrollCap
         run: git clone --depth 1 https://github.com/EthanShen10086/ScrollCap.git upstream
 
+      - name: Patch Swift 6 concurrency error
+        working-directory: upstream
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib
+          f = pathlib.Path("Packages/CaptureKit/Sources/CaptureKitIOS/ReplayKitCaptureService.swift")
+          s = f.read_text()
+          s = s.replace("let localRecorder = self.recorder",
+                        "let localRecorder = self.recorder\n        let context = self.ciContext")
+          s = s.replace("self.ciContext.createCGImage", "context.createCGImage")
+          f.write_text(s)
+          print("patched")
+          PYEOF
+          grep -n "context" Packages/CaptureKit/Sources/CaptureKitIOS/ReplayKitCaptureService.swift | head -5
+
       - name: Select Xcode 16
         run: sudo xcode-select -s /Applications/Xcode_16.app/Contents/Developer
+
+      - name: Install XcodeGen and regenerate project
+        working-directory: upstream
+        run: |
+          brew install xcodegen
+          python3 - <<'PYEOF'
+          import re, pathlib
+          p = pathlib.Path("project.yml")
+          lines = p.read_text().splitlines()
+          out, skip = [], False
+          for line in lines:
+              if re.match(r"\s*com\.apple\.developer\.(icloud|ubiquity)", line):
+                  skip = True
+                  continue
+              if skip and re.match(r"\s*- ", line):
+                  continue
+              skip = False
+              out.append(line)
+          p.write_text("\n".join(out) + "\n")
+          print("iCloud entitlements stripped")
+          PYEOF
+          xcodegen generate
+          cat App/iOS/ScrollCapiOS.entitlements
 
       - name: Build unsigned (Release, device)
         working-directory: upstream
         run: |
+          set -o pipefail
           xcodebuild \
             -project ScrollCap.xcodeproj \
             -scheme ScrollCap-iOS \
@@ -30,7 +69,21 @@ jobs:
             -derivedDataPath "$GITHUB_WORKSPACE/build" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            build
+            build 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -50
+
+      - name: Show build errors
+        if: failure()
+        run: |
+          echo "## Build errors" >> "$GITHUB_STEP_SUMMARY"
+          grep -E "error:|BUILD FAILED" build.log | head -50 >> "$GITHUB_STEP_SUMMARY" || true
+          grep -E "error:|BUILD FAILED" build.log | head -50 || true
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
 
       - name: Package unsigned IPA
         run: |
