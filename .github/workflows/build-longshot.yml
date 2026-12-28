@@ -1,0 +1,67 @@
+name: Build unsigned LongShot IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-longshot.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Clone upstream LongShot
+        run: git clone --depth 1 https://github.com/Mrooze-zeng/longshot-ios.git upstream
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: upstream
+        run: xcodegen generate
+
+      - name: Build unsigned (Release, device)
+        working-directory: upstream
+        run: |
+          xcodebuild \
+            -project LongShot.xcodeproj \
+            -scheme LongShotApp \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$GITHUB_WORKSPACE/build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
+          echo "App: $APP"
+          test -n "$APP"
+          ls "$APP/PlugIns" || true
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry LongShot-unsigned.ipa Payload
+          shasum -a 256 LongShot-unsigned.ipa | tee LongShot-unsigned.ipa.sha256
+          ls -lh LongShot-unsigned.ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LongShot-unsigned-ipa
+          path: |
+            LongShot-unsigned.ipa
+            LongShot-unsigned.ipa.sha256
+
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" LongShot-unsigned.ipa LongShot-unsigned.ipa.sha256 \
+            --repo "${{ github.repository }}" \
+            --title "LongShot unsigned IPA ($TAG)" \
+            --notes "Unsigned IPA built from Mrooze-zeng/longshot-ios. Sign it yourself; keep extensions and App Group entitlement."
