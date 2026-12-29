@@ -12,31 +12,54 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
+    timeout-minutes: 40
     steps:
       - name: Clone upstream ScrollCap
         run: git clone --depth 1 https://github.com/EthanShen10086/ScrollCap.git upstream
 
-      - name: Patch Swift 6 concurrency error
+      - name: Patch upstream compile errors
         working-directory: upstream
         run: |
           python3 - <<'PYEOF'
-          import pathlib
-          f = pathlib.Path("Packages/CaptureKit/Sources/CaptureKitIOS/ReplayKitCaptureService.swift")
-          s = f.read_text()
-          s = s.replace("let localRecorder = self.recorder",
-                        "let localRecorder = self.recorder\n        let context = self.ciContext")
-          s = s.replace("self.ciContext.createCGImage", "context.createCGImage")
-          f.write_text(s)
-          print("patched")
-          PYEOF
-          grep -n "context" Packages/CaptureKit/Sources/CaptureKitIOS/ReplayKitCaptureService.swift | head -5
+          import pathlib, sys
 
-      - name: Select latest Xcode 16
+          def patch(path, pairs):
+              f = pathlib.Path(path)
+              s = f.read_text()
+              for old, new in pairs:
+                  if old not in s:
+                      print(f"PATCH FAILED in {path}: not found: {old!r}")
+                      sys.exit(1)
+                  s = s.replace(old, new)
+              f.write_text(s)
+              print(f"patched {path}")
+
+          # 1. Swift 6: main actor-isolated ciContext used in Sendable closure
+          patch("Packages/CaptureKit/Sources/CaptureKitIOS/ReplayKitCaptureService.swift", [
+              ("let localRecorder = self.recorder",
+               "let localRecorder = self.recorder\n        let context = self.ciContext"),
+              ("self.ciContext.createCGImage", "context.createCGImage"),
+          ])
+
+          # 2. APIClient: protocol conformance breaks Sendable checks, and
+          #    default arguments are invisible through the protocol existential,
+          #    so every call site misses headers/config. Use the concrete actor.
+          patch("App/Shared/Networking/APIClient.swift", [
+              ("actor APIClient: NetworkClient {", "actor APIClient {"),
+              ("static let shared: any NetworkClient = APIClient()",
+               "static let shared = APIClient()"),
+          ])
+
+          # 3. ExportSheet: exportToData returns Data?, write needs unwrapping
+          patch("App/Shared/ExportSheet.swift", [
+              ("try data.write(to: tempURL)", "try data?.write(to: tempURL)"),
+          ])
+          PYEOF
+
+      - name: Select Xcode 16.4
         run: |
           ls -d /Applications/Xcode*.app
-          XCODE=$(ls -d /Applications/Xcode_16*.app | sort -V | tail -1)
-          echo "Using $XCODE"
-          sudo xcode-select -s "$XCODE/Contents/Developer"
+          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
           xcodebuild -version
 
       - name: Install XcodeGen and regenerate project
@@ -62,40 +85,42 @@ jobs:
           xcodegen generate
           cat App/iOS/ScrollCapiOS.entitlements
 
-      - name: Build unsigned (Release, device)
+      - name: Build unsigned (Debug, device)
         working-directory: upstream
         run: |
           set -o pipefail
+          echo "CONFIG=Debug" >> "$GITHUB_ENV"
           xcodebuild \
             -project ScrollCap.xcodeproj \
             -scheme ScrollCap-iOS \
-            -configuration Release \
+            -configuration Debug \
             -destination 'generic/platform=iOS' \
             -derivedDataPath "$GITHUB_WORKSPACE/build" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            build 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -50
+            build 2>&1 | tee "$GITHUB_WORKSPACE/build-Debug.log" | tail -30
 
-      - name: Show build errors
+      - name: Show build errors as annotations
         if: failure()
         run: |
-          echo "## Build errors" >> "$GITHUB_STEP_SUMMARY"
-          grep -E "error:|BUILD FAILED" build.log | head -50 >> "$GITHUB_STEP_SUMMARY" || true
-          grep -E "error:|BUILD FAILED" build.log | head -50 || true
+          echo "## Errors in build-Debug.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -E "error:" build-Debug.log | head -20 >> "$GITHUB_STEP_SUMMARY" || true
+          grep -E "error:" build-Debug.log | head -10 | while IFS= read -r line; do echo "::error::$line"; done
 
-      - name: Upload build log
+      - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: build.log
+          path: build-*.log
 
       - name: Package unsigned IPA
         run: |
-          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
-          echo "App: $APP"
+          APP=$(find "build/Build/Products/${CONFIG}-iphoneos" -maxdepth 1 -name '*.app' | head -1)
+          echo "App: $APP (config $CONFIG)"
           test -n "$APP"
-          ls "$APP/PlugIns" || true
+          ls "$APP/PlugIns"
+          test "$(ls "$APP/PlugIns" | grep -c '\.appex$')" -ge 2
           mkdir -p Payload
           cp -R "$APP" Payload/
           zip -qry ScrollCap-unsigned.ipa Payload
@@ -114,8 +139,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="scrollcap-build-${{ github.run_number }}"
+          TAG="scrollcap-build-${{ github.run_number }}-${{ github.run_attempt }}"
           gh release create "$TAG" ScrollCap-unsigned.ipa ScrollCap-unsigned.ipa.sha256 \
             --repo "${{ github.repository }}" \
-            --title "ScrollCap unsigned IPA ($TAG)" \
-            --notes "Unsigned IPA built from EthanShen10086/ScrollCap (MIT). Sign it yourself; keep extensions and App Group entitlement."
+            --title "ScrollCap unsigned IPA ($TAG, $CONFIG)" \
+            --notes "Unsigned IPA built from EthanShen10086/ScrollCap (MIT), $CONFIG configuration. Sign it yourself; keep extensions and App Group entitlement."
