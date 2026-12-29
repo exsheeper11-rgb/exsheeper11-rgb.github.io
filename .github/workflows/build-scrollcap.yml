@@ -268,13 +268,14 @@ jobs:
               @State private var showExport = false
           
               var body: some View {
+                  let pickerTitle = selection.isEmpty ? "选择图片" : "已选择 \(selection.count) 张 · 重新选择"
                   ScrollView {
                       VStack(alignment: .leading, spacing: 20) {
                           Text("从相册选择已有截图，按从上到下顺序依次勾选。")
                               .foregroundStyle(.secondary)
                           PhotosPicker(selection: $selection, maxSelectionCount: 12,
                                        selectionBehavior: .ordered, matching: .images) {
-                              Label(selection.isEmpty ? "选择图片" : "已选择 \(selection.count) 张 · 重新选择",
+                              Label(pickerTitle,
                                     systemImage: "photo.on.rectangle.angled")
                                   .frame(maxWidth: .infinity)
                           }
@@ -412,7 +413,11 @@ jobs:
       - name: Install XcodeGen and regenerate project
         working-directory: upstream
         run: |
-          brew install xcodegen
+          curl --fail --silent --show-error --location --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip"
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen"
+          XCODEGEN="$RUNNER_TEMP/xcodegen/xcodegen/bin/xcodegen"
+          "$XCODEGEN" --version
           python3 - <<'PYEOF'
           import re, pathlib
           p = pathlib.Path("project.yml")
@@ -429,7 +434,7 @@ jobs:
           p.write_text("\n".join(out) + "\n")
           print("iCloud entitlements stripped")
           PYEOF
-          xcodegen generate
+          "$XCODEGEN" generate
           cat App/iOS/ScrollCapiOS.entitlements
 
       - name: Build unsigned (Debug, device)
