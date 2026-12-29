@@ -65,6 +65,12 @@ jobs:
           patch("App/Shared/Services/LiveActivityManager.swift", [
               ("import ActivityKit", "@preconcurrency import ActivityKit"),
           ])
+          # 5. CaptureView still passes an obsolete argument to ExportSheet.
+          # SwiftUI's large ViewBuilder hides this as a type-checking timeout.
+          patch("App/Shared/CaptureView.swift", [
+              ("ExportSheet(screenshot: screenshot, viewModel: self.viewModel)",
+               "ExportSheet(screenshot: screenshot)"),
+          ])
           PYEOF
 
       - name: Select Xcode 16.4
