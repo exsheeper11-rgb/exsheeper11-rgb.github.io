@@ -1,13 +1,14 @@
-name: Build unsigned ScrollCap IPA
+name: Build unsigned ScrollCap IPA (test)
 
 on:
   workflow_dispatch:
   push:
+    branches: [scrollcap-ipa-test]
     paths:
       - ".github/workflows/build-scrollcap.yml"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -15,7 +16,12 @@ jobs:
     timeout-minutes: 40
     steps:
       - name: Clone upstream ScrollCap
-        run: git clone --depth 1 https://github.com/EthanShen10086/ScrollCap.git upstream
+        run: |
+          git init upstream
+          git -C upstream remote add origin https://github.com/EthanShen10086/ScrollCap.git
+          git -C upstream fetch --depth 1 origin 337015341d9a0ab5d009ae0d042622f74693c907
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "337015341d9a0ab5d009ae0d042622f74693c907"
 
       - name: Patch upstream compile errors
         working-directory: upstream
@@ -53,6 +59,11 @@ jobs:
           # 3. ExportSheet: exportToData returns Data?, write needs unwrapping
           patch("App/Shared/ExportSheet.swift", [
               ("try data.write(to: tempURL)", "try data?.write(to: tempURL)"),
+          ])
+          # 4. Xcode 16.4 ActivityKit predates full Swift 6 Sendable annotations.
+          # Limit compatibility treatment to this import, not the whole app.
+          patch("App/Shared/Services/LiveActivityManager.swift", [
+              ("import ActivityKit", "@preconcurrency import ActivityKit"),
           ])
           PYEOF
 
@@ -135,12 +146,3 @@ jobs:
             ScrollCap-unsigned.ipa
             ScrollCap-unsigned.ipa.sha256
 
-      - name: Publish release asset
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="scrollcap-build-${{ github.run_number }}-${{ github.run_attempt }}"
-          gh release create "$TAG" ScrollCap-unsigned.ipa ScrollCap-unsigned.ipa.sha256 \
-            --repo "${{ github.repository }}" \
-            --title "ScrollCap unsigned IPA ($TAG, $CONFIG)" \
-            --notes "Unsigned IPA built from EthanShen10086/ScrollCap (MIT), $CONFIG configuration. Sign it yourself; keep extensions and App Group entitlement."
