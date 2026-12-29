@@ -184,7 +184,15 @@ jobs:
                       return true
                   }
                   guard ok else { throw Failure.render }
-                  return Gray(bytes:bytes,height:img.height)
+                  // The Core Graphics bitmap context row order is normalized explicitly
+                  // to the top-to-bottom order used by CGImage.cropping.
+                  var ordered = [UInt8]()
+                  ordered.reserveCapacity(bytes.count)
+                  for row in (0..<img.height).reversed() {
+                      let start = row * Gray.width
+                      ordered.append(contentsOf: bytes[start..<(start + Gray.width)])
+                  }
+                  return Gray(bytes:ordered,height:img.height)
               }
           
               // Compare the lower part of the previous screenshot with the upper
@@ -228,7 +236,11 @@ jobs:
                       }
                   }
                   let sorted=refined.sorted { $0.s < $1.s }
-                  guard let best=sorted.first,best.s.isFinite,best.s<0.42 else { return nil }
+                  guard let best=sorted.first else { return nil }
+                  #if os(macOS)
+                  print("overlap candidate: shift=\(best.d) score=\(best.s), a=\(a.height), b=\(b.height)")
+                  #endif
+                  guard best.s.isFinite,best.s<0.42 else { return nil }
                   if let other=sorted.first(where:{abs($0.d-best.d)>max(5,strideSize*2)}),
                      best.s>0.03,other.s<best.s*1.15 { return nil }
                   return a.height-best.d
