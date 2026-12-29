@@ -210,18 +210,24 @@ jobs:
                       let end=min(overlap,a.height-a.height/20-d)
                       guard end-top>=max(12,minHeight/20) else { return .infinity }
                       let step=max(1,(end-top)/75)
-                      var difference=0, texture=0, count=0
+                      var difference=0, count=0
+                      var sumA=0.0, sumB=0.0, squaresA=0.0, squaresB=0.0
                       for row in stride(from:top,to:end,by:step) {
                           let ai=(d+row)*Gray.width, bi=row*Gray.width
                           for x in stride(from:6,to:58,by:2) {
                               let av=Int(a.bytes[ai+x]), bv=Int(b.bytes[bi+x])
                               difference += abs(av-bv)
-                              texture += abs(av-Int(a.bytes[ai+x+1])) + abs(bv-Int(b.bytes[bi+x+1]))
+                              sumA += Double(av); sumB += Double(bv)
+                              squaresA += Double(av*av); squaresB += Double(bv*bv)
                               count += 1
                           }
                       }
-                      guard count>0,Double(texture)/Double(count)>=2.0 else { return .infinity }
-                      return Double(difference)/Double(max(1,texture+count*2))
+                      guard count>0 else { return .infinity }
+                      let n=Double(count)
+                      let stdA=sqrt(max(0,squaresA/n-(sumA/n)*(sumA/n)))
+                      let stdB=sqrt(max(0,squaresB/n-(sumB/n)*(sumB/n)))
+                      guard min(stdA,stdB)>=4 else { return .infinity }
+                      return (Double(difference)/n)/(stdA+stdB+4)
                   }
                   var candidates:[(d:Int,s:Double)] = []
                   for d in stride(from:lo,through:hi,by:strideSize) {
