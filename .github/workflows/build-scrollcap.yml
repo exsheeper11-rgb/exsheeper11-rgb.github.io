@@ -71,6 +71,313 @@ jobs:
               ("ExportSheet(screenshot: screenshot, viewModel: self.viewModel)",
                "ExportSheet(screenshot: screenshot)"),
           ])
+          # 6. Add offline photo picking and long screenshot merging on iOS.
+          patch("App/Shared/CaptureView.swift", [
+              ("            self.iOSInstructions\n",
+               "            self.iOSInstructions\n            NavigationLink { PhotoStitchView() } label: {\n                Label(\"图片拼接\", systemImage: \"photo.on.rectangle.angled\")\n            }\n            .buttonStyle(.borderedProminent)\n"),
+          ])
+          pathlib.Path("App/iOS/PhotoStitchEngine.swift").write_text(r'''import CoreGraphics
+          import Foundation
+          import ImageIO
+          
+          actor PhotoStitchEngine {
+              struct Result: Sendable {
+                  let image: CGImage
+                  let matchedPairs: Int
+                  let unmatchedPairs: Int
+              }
+          
+              enum Failure: LocalizedError {
+                  case unreadable, dimensions, tooLarge, render
+                  var errorDescription: String? {
+                      switch self {
+                      case .unreadable: "无法读取图片，请重新选择。"
+                      case .dimensions: "请至少选择两张有效图片。"
+                      case .tooLarge: "拼接后的图片过大，请减少图片数量后重试。"
+                      case .render: "图片拼接失败，请尝试直接拼接模式。"
+                      }
+                  }
+              }
+          
+              private struct Gray {
+                  let bytes: [UInt8]
+                  let height: Int
+                  static let width = 64
+              }
+          
+              func stitch(data: [Data], automatic: Bool) throws -> Result {
+                  let images = try data.map { data in
+                      guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+                            let image = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                              kCGImageSourceCreateThumbnailFromImageAlways: true,
+                              kCGImageSourceCreateThumbnailWithTransform: true,
+                              kCGImageSourceThumbnailMaxPixelSize: 4096
+                            ] as CFDictionary) else { throw Failure.unreadable }
+                      return image
+                  }
+                  return try stitch(images: images, automatic: automatic)
+              }
+          
+              func stitch(images: [CGImage], automatic: Bool) throws -> Result {
+                  guard images.count >= 2, let minWidth = images.map(\.width).min(), minWidth > 0 else {
+                      throw Failure.dimensions
+                  }
+                  let width = min(minWidth, 1440)
+                  let frames = try images.map { try resize($0, width: width) }
+                  let grays = automatic ? try frames.map { try gray($0) } : []
+                  var tops = Array(repeating: 0, count: frames.count)
+                  var bottoms = Array(repeating: 0, count: frames.count)
+                  var matched = 0
+                  var unmatched = 0
+                  for i in 1..<frames.count {
+                      if automatic, let overlap = findOverlap(grays[i-1], grays[i]) {
+                          let cut = overlap / 2
+                          if tops[i-1] + overlap - cut < frames[i-1].height,
+                             cut < frames[i].height {
+                              bottoms[i-1] = overlap - cut
+                              tops[i] = cut
+                              matched += 1
+                          } else { unmatched += 1 }
+                      } else if automatic { unmatched += 1 }
+                  }
+                  var total = 0
+                  for i in frames.indices {
+                      total += frames[i].height - tops[i] - bottoms[i]
+                  }
+                  guard total > 0, total <= 32_000, width * total <= 32_000_000 else { throw Failure.tooLarge }
+                  guard let ctx = CGContext(data:nil, width:width, height:total, bitsPerComponent:8,
+                      bytesPerRow: width*4, space:CGColorSpaceCreateDeviceRGB(),
+                      bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { throw Failure.render }
+                  var y = 0
+                  for i in frames.indices {
+                      let h = frames[i].height - tops[i] - bottoms[i]
+                      guard let crop = frames[i].cropping(to:CGRect(x:0,y:tops[i],width:width,height:h)) else {
+                          throw Failure.render
+                      }
+                      ctx.draw(crop, in:CGRect(x:0,y:total-y-h,width:width,height:h))
+                      y += h
+                  }
+                  guard let image = ctx.makeImage() else { throw Failure.render }
+                  return Result(image:image, matchedPairs:matched, unmatchedPairs:unmatched)
+              }
+          
+              private func resize(_ image: CGImage, width: Int) throws -> CGImage {
+                  if image.width == width { return image }
+                  let h = max(1, Int((Double(image.height)*Double(width)/Double(image.width)).rounded()))
+                  guard let ctx = CGContext(data:nil,width:width,height:h,bitsPerComponent:8,
+                      bytesPerRow:width*4,space:CGColorSpaceCreateDeviceRGB(),
+                      bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { throw Failure.render }
+                  ctx.interpolationQuality = .high
+                  ctx.draw(image,in:CGRect(x:0,y:0,width:width,height:h))
+                  guard let output=ctx.makeImage() else { throw Failure.render }
+                  return output
+              }
+          
+              private func gray(_ img: CGImage) throws -> Gray {
+                  var bytes = [UInt8](repeating:0,count:Gray.width*img.height)
+                  let ok = bytes.withUnsafeMutableBytes { ptr -> Bool in
+                      guard let ctx = CGContext(data:ptr.baseAddress,width:Gray.width,height:img.height,
+                          bitsPerComponent:8,bytesPerRow:Gray.width,space:CGColorSpaceCreateDeviceGray(),
+                          bitmapInfo:CGImageAlphaInfo.none.rawValue) else { return false }
+                      ctx.interpolationQuality = .medium
+                      ctx.draw(img,in:CGRect(x:0,y:0,width:Gray.width,height:img.height))
+                      return true
+                  }
+                  guard ok else { throw Failure.render }
+                  return Gray(bytes:bytes,height:img.height)
+              }
+          
+              // Compare the lower part of the previous screenshot with the upper
+              // part of the next. Ignore the outer screen chrome; require texture
+              // so two white/blank areas cannot masquerade as a match.
+              private func findOverlap(_ a: Gray, _ b: Gray) -> Int? {
+                  let minHeight = min(a.height,b.height)
+                  let minimum = max(24,minHeight/9)
+                  let lo = max(2,a.height-b.height+2)
+                  let hi = a.height-minimum
+                  guard lo<=hi else { return nil }
+                  let strideSize=max(1,minHeight/260)
+                  func score(_ d: Int) -> Double {
+                      let overlap=min(a.height-d,b.height)
+                      let top=max(0,b.height/20)
+                      let end=min(overlap,a.height-a.height/20-d)
+                      guard end-top>=max(12,minHeight/20) else { return .infinity }
+                      let step=max(1,(end-top)/75)
+                      var difference=0, texture=0, count=0
+                      for row in stride(from:top,to:end,by:step) {
+                          let ai=(d+row)*Gray.width, bi=row*Gray.width
+                          for x in stride(from:6,to:58,by:2) {
+                              let av=Int(a.bytes[ai+x]), bv=Int(b.bytes[bi+x])
+                              difference += abs(av-bv)
+                              texture += abs(av-Int(a.bytes[ai+x+1])) + abs(bv-Int(b.bytes[bi+x+1]))
+                              count += 1
+                          }
+                      }
+                      guard count>0,Double(texture)/Double(count)>=2.0 else { return .infinity }
+                      return Double(difference)/Double(max(1,texture+count*2))
+                  }
+                  var candidates:[(d:Int,s:Double)] = []
+                  for d in stride(from:lo,through:hi,by:strideSize) {
+                      candidates.append((d,score(d)))
+                  }
+                  let coarse=candidates.sorted { $0.s < $1.s }.prefix(8)
+                  var seen=Set<Int>(), refined:[(d:Int,s:Double)]=[]
+                  for candidate in coarse {
+                      for d in max(lo,candidate.d-strideSize)...min(hi,candidate.d+strideSize) where seen.insert(d).inserted {
+                          refined.append((d,score(d)))
+                      }
+                  }
+                  let sorted=refined.sorted { $0.s < $1.s }
+                  guard let best=sorted.first,best.s.isFinite,best.s<0.42 else { return nil }
+                  if let other=sorted.first(where:{abs($0.d-best.d)>max(5,strideSize*2)}),
+                     best.s>0.03,other.s<best.s*1.15 { return nil }
+                  return a.height-best.d
+              }
+          }
+          ''')
+          pathlib.Path("App/iOS/PhotoStitchView.swift").write_text(r'''#if os(iOS)
+          import SwiftUI
+          import PhotosUI
+          import SharedModels
+          
+          @MainActor
+          struct PhotoStitchView: View {
+              @Environment(AppState.self) private var appState
+              @State private var selection: [PhotosPickerItem] = []
+              @State private var automatic = true
+              @State private var busy = false
+              @State private var message = ""
+              @State private var screenshot: Screenshot?
+              @State private var showExport = false
+          
+              var body: some View {
+                  ScrollView {
+                      VStack(alignment: .leading, spacing: 20) {
+                          Text("从相册选择已有截图，按从上到下顺序依次勾选。")
+                              .foregroundStyle(.secondary)
+                          PhotosPicker(selection: $selection, maxSelectionCount: 12,
+                                       selectionBehavior: .ordered, matching: .images) {
+                              Label(selection.isEmpty ? "选择图片" : "已选择 \(selection.count) 张 · 重新选择",
+                                    systemImage: "photo.on.rectangle.angled")
+                                  .frame(maxWidth: .infinity)
+                          }
+                          .buttonStyle(.borderedProminent)
+                          .disabled(busy)
+          
+                          Toggle("自动检测重叠并去重", isOn: $automatic)
+                              .disabled(busy)
+                          Text(automatic ? "尝试匹配相邻截图重叠内容，无法可靠匹配时保留原图直接连接。" : "按选择顺序纵向连接所有图片，不裁掉重叠区域。")
+                              .font(.footnote)
+                              .foregroundStyle(.secondary)
+          
+                          Button {
+                              Task { await makeImage() }
+                          } label: {
+                              if busy {
+                                  ProgressView().frame(maxWidth: .infinity)
+                              } else {
+                                  Label("开始拼接", systemImage: "rectangle.stack")
+                                      .frame(maxWidth: .infinity)
+                              }
+                          }
+                          .buttonStyle(.borderedProminent)
+                          .disabled(selection.count < 2 || busy)
+          
+                          if !message.isEmpty {
+                              Text(message).font(.footnote).foregroundStyle(.secondary)
+                          }
+                          if let result = screenshot {
+                              Button {
+                                  showExport = true
+                              } label: {
+                                  Label("保存或分享长图", systemImage: "square.and.arrow.up")
+                                      .frame(maxWidth: .infinity)
+                              }
+                              .buttonStyle(.borderedProminent)
+                              Image(decorative: result.image, scale: 1)
+                                  .resizable().scaledToFit()
+                                  .clipShape(RoundedRectangle(cornerRadius: 8))
+                          }
+                      }
+                      .padding()
+                  }
+                  .navigationTitle("图片拼接")
+                  .sheet(isPresented: $showExport) {
+                      if let result = screenshot { ExportSheet(screenshot: result) }
+                  }
+              }
+          
+              private func makeImage() async {
+                  guard !busy, selection.count >= 2 else { return }
+                  busy = true
+                  screenshot = nil
+                  message = "正在读取图片…"
+                  defer { busy = false }
+                  do {
+                      let picked = selection
+                      var data:[Data] = []
+                      for item in picked {
+                          guard let bytes = try await item.loadTransferable(type: Data.self) else {
+                              message = "有图片无法读取，请重新选择。"
+                              return
+                          }
+                          data.append(bytes)
+                      }
+                      message = "正在拼接…"
+                      let result = try await PhotoStitchEngine().stitch(data: data, automatic: automatic)
+                      let output = Screenshot(image: result.image,
+                          metadata: ScreenshotMetadata(frameCount: data.count, totalHeight: CGFloat(result.image.height)))
+                      screenshot = output
+                      appState.addScreenshot(output)
+                      message = automatic
+                          ? "拼接完成 · \(result.matchedPairs) 处自动去重，\(result.unmatchedPairs) 处直接连接"
+                          : "拼接完成 · \(data.count) 张图片"
+                  } catch {
+                      message = error.localizedDescription
+                  }
+              }
+          }
+          #endif
+          ''')
+          pathlib.Path("PhotoStitchChecks.swift").write_text(r'''import CoreGraphics
+          import Foundation
+          
+          @main
+          struct PhotoStitchChecks {
+              static func image(width: Int, height: Int, blank: Bool = false) -> CGImage {
+                  var bytes = [UInt8](repeating: 255, count: width * height)
+                  if !blank {
+                      for y in 0..<height {
+                          for x in 0..<width {
+                              let a = y / 6, b = x / 5
+                              bytes[y*width+x] = UInt8(truncatingIfNeeded: a*71 + b*109 + a*b*17)
+                          }
+                      }
+                  }
+                  let provider=CGDataProvider(data:Data(bytes) as CFData)!
+                  return CGImage(width:width,height:height,bitsPerComponent:8,bitsPerPixel:8,
+                      bytesPerRow:width,space:CGColorSpaceCreateDeviceGray(),
+                      bitmapInfo:CGBitmapInfo(rawValue:CGImageAlphaInfo.none.rawValue),provider:provider,
+                      decode:nil,shouldInterpolate:false,intent:.defaultIntent)!
+              }
+              static func main() async throws {
+                  let original=image(width:160,height:550)
+                  let a=original.cropping(to:CGRect(x:0,y:0,width:160,height:280))!
+                  let b=original.cropping(to:CGRect(x:0,y:130,width:160,height:280))!
+                  let c=original.cropping(to:CGRect(x:0,y:270,width:160,height:280))!
+                  let engine=PhotoStitchEngine()
+                  let auto=try await engine.stitch(images:[a,b,c],automatic:true)
+                  precondition(auto.matchedPairs==2 && auto.unmatchedPairs==0, "expected two aligned overlaps, got \(auto.matchedPairs)")
+                  precondition(auto.image.width==160 && auto.image.height==550, "unexpected dimensions \(auto.image.width)x\(auto.image.height)")
+                  let direct=try await engine.stitch(images:[a,b,c],automatic:false)
+                  precondition(direct.image.height==840 && direct.image.width==160)
+                  let blank=image(width:160,height:280,blank:true)
+                  let fallback=try await engine.stitch(images:[blank,blank],automatic:true)
+                  precondition(fallback.image.height==560 && fallback.unmatchedPairs==1)
+                  print("Photo stitch checks passed: automatic merge, ordered stacking, blank fallback.")
+              }
+          }
+          ''')
           PYEOF
 
       - name: Select Xcode 16.4
@@ -78,6 +385,12 @@ jobs:
           ls -d /Applications/Xcode*.app
           sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
           xcodebuild -version
+
+      - name: Test photo stitching engine with synthetic screenshots
+        working-directory: upstream
+        run: |
+          xcrun swiftc -swift-version 6 -parse-as-library App/iOS/PhotoStitchEngine.swift PhotoStitchChecks.swift -o /tmp/scrollcap-photo-checks
+          /tmp/scrollcap-photo-checks
 
       - name: Install XcodeGen and regenerate project
         working-directory: upstream
